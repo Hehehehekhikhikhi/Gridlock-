@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gridlock: the OS deadlock simulator</title>
+<link href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;700;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#dfe3e0;--ink:#17201d;--panel:#fff;--sign:#0b6b45;--road:#343a40;--line:#f4c20d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Overpass,system-ui,sans-serif}
+header{background:var(--sign);color:#fff;padding:18px 16px;border-bottom:8px solid var(--line)}
+header h1{margin:0;font-size:clamp(2rem,7vw,3.4rem);font-weight:900;line-height:1}
+header p{margin:6px 0 0;max-width:60ch}
+main{max-width:1100px;margin:auto;padding:16px;display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
+section{background:var(--panel);border-radius:10px;padding:14px;min-width:0}
+h2{font-size:1.1rem;margin:0 0 8px}
+svg{display:block;width:100%;height:auto}
+button,select{font:700 .95rem Overpass,sans-serif;padding:8px 12px;border:2px solid var(--ink);border-radius:6px;background:#fff;color:var(--ink);cursor:pointer}
+button.on{background:var(--ink);color:#fff}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:3px solid #2563eb;outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0;align-items:center}
+.truck{transition:transform .45s}
+table{width:100%;border-collapse:collapse;text-align:center}
+td,th{border-bottom:1px solid #ddd;padding:4px}
+#status{font-weight:900;font-size:1.15rem;padding:10px;border-radius:6px;background:#eef1ef}
+#status.bad{background:#b91c1c;color:#fff}
+#log{height:150px;overflow:auto;margin:0;padding-left:18px;font-size:.9rem}
+@media(prefers-reduced-motion:reduce){.truck{transition:none}}
+</style>
+</head>
+<body>
+<header><h1>Gridlock</h1><p>Four long trucks, four road blocks. Trucks are processes, blocks are resources. Cause a deadlock, then stop it with an operating system’s tricks.</p></header>
+<main>
+<section>
+  <div id="status" aria-live="polite"></div>
+  <svg id="road" viewBox="0 0 400 400" role="img" aria-label="Road junction with four blocks R0 to R3"></svg>
+  <div class="row" id="modes"></div>
+  <p id="hint"></p>
+  <div class="row"><button id="rush">Rush hour</button><button id="step">Step</button><button id="play">Play</button><button id="reset">Reset</button></div>
+  <div class="row" id="senders"></div>
+</section>
+<section>
+  <h2>Wait-for graph</h2>
+  <svg id="graph" viewBox="0 0 300 200" role="img" aria-label="Which truck waits for which"></svg>
+  <h2>Resource table</h2>
+  <table><thead><tr><th>Process</th><th>Allocation</th><th>Need</th></tr></thead><tbody id="tbl"></tbody></table>
+  <p id="score"></p>
+  <h2>What the system decided</h2>
+  <ul id="log"></ul>
+</section>
+</main>
+<script>
+const NAMES=['North','East','South','West'],ENTRY=[1,2,3,0],COL=['#e4572e','#2563eb','#0f9d58','#9333ea'];
+const CELL=[[160,160],[240,160],[240,240],[160,240]],WAIT=[[240,70],[330,240],[160,330],[70,160]],PT=[[150,35],[250,100],[150,165],[50,100]];
+const MODES={none:['No protection','A free block is always given away. Press Rush hour, then Play, and watch it jam.'],
+bank:['Banker’s avoidance','A block is given only if every truck can still finish afterwards (safe state).'],
+detect:['Detect and recover','Blocks are given freely. When the graph has a cycle, one truck is forced to reverse.']};
+let mode='none',trucks,turn,passed,jams,refused,dead,timer=null;
+const $=id=>document.getElementById(id);
+const path=(i,n)=>Array.from({length:n},(_,k)=>(ENTRY[i]+k)%4);
+const held=t=>t.path.slice(0,t.h);
+const need=t=>t.path.slice(t.h);
+const holder=c=>trucks.findIndex(t=>t.on&&held(t).includes(c));
+const name=i=>'P'+i+' ('+NAMES[i]+')';
+function log(m){const li=document.createElement('li');li.textContent=m;$('log').prepend(li)}
+
+/* Banker's safety algorithm: returns a safe order, or null if unsafe */
+function safeOrder(){
+  const free=new Set([0,1,2,3].filter(c=>holder(c)<0)),left=trucks.map((t,i)=>i).filter(i=>trucks[i].on),order=[];
+  while(left.length){
+    const k=left.findIndex(i=>need(trucks[i]).every(c=>free.has(c)));
+    if(k<0)return null;
+    const i=left.splice(k,1)[0];held(trucks[i]).forEach(c=>free.add(c));order.push('P'+i);
+  }
+  return order;
+}
+/* Edge i -> j means truck i waits for a block held by truck j */
+const waits=()=>trucks.map(t=>t.on&&t.h<t.path.length?holder(t.path[t.h]):-1);
+function cycle(){
+  const w=waits();
+  for(let s=0;s<4;s++){const seen=[];let v=s;
+    while(v>=0&&!seen.includes(v)){seen.push(v);v=w[v]}
+    if(v>=0)return seen.slice(seen.indexOf(v));}
+  return null;
+}
+function act(i){
+  const t=trucks[i];
+  if(!t.on||t.back)return false;
+  if(t.h===t.path.length){t.on=false;t.h=0;passed++;trucks.forEach(x=>x.back=false);log(name(i)+' crossed and released its blocks.');return true}
+  const c=t.path[t.h];
+  if(holder(c)>=0)return false;
+  t.h++;
+  if(mode==='bank'){const o=safeOrder();
+    if(!o){t.h--;refused++;log('Refused R'+c+' to '+name(i)+': unsafe state.');return false}
+    log('Gave R'+c+' to '+name(i)+'. Safe order: '+o.join(', '));
+  }else log('Gave R'+c+' to '+name(i)+'.');
+  return true;
+}
+function step(){
+  if(dead)return;
+  let moved=false;
+  for(let k=0;k<4&&!moved;k++){const i=(turn+k)%4;if(act(i)){moved=true;turn=(i+1)%4}}
+  const cy=cycle();
+  if(cy){jams++;const list=cy.map(i=>'P'+i).join(' → ')+' → P'+cy[0];
+    if(mode==='detect'){const v=cy.reduce((a,b)=>trucks[b].h<trucks[a].h?b:a);
+      trucks[v].h=0;trucks[v].back=true;log('Cycle '+list+'. '+name(v)+' reversed (preempted).');}
+    else{dead=true;log('Deadlock: '+list+'.');stop()}
+  }
+  if(!trucks.some(t=>t.on))stop();
+  draw();
+}
+function send(i){const t=trucks[i];if(t.on||dead)return;t.on=true;t.h=0;t.back=false;t.path=path(i,+$('turn'+i).value);log(name(i)+' arrived.');draw()}
+function stop(){clearInterval(timer);timer=null;$('play').textContent='Play'}
+function reset(){stop();trucks=NAMES.map(()=>({on:false,h:0,back:false,path:[]}));turn=passed=jams=refused=0;dead=false;$('log').innerHTML='';draw()}
+
+function draw(){
+  let s='<rect width="400" height="400" fill="#b9c4b4"/><path d="M120 0h160v120h120v160h-120v120h-160v-120h-120v-160h120z" fill="#343a40"/><path d="M200 0v120M200 280v120M0 200h120M280 200h120" stroke="#f4c20d" stroke-width="5" stroke-dasharray="16 10"/>';
+  CELL.forEach(([x,y],c)=>{const h=holder(c);s+=`<rect x="${x-37}" y="${y-37}" width="74" height="74" rx="8" fill="${h<0?'none':COL[h]}" stroke="#fff" stroke-dasharray="6 5"/><text x="${x-30}" y="${y-20}" fill="#fff" font-weight="700">R${c}</text>`});
+  const svg=$('road');
+  svg.querySelector('.bg').innerHTML=s;
+  trucks.forEach((t,i)=>{const g=$('t'+i),[x,y]=t.h?CELL[t.path[t.h-1]]:WAIT[i];g.style.transform=`translate(${x}px,${y}px)`;g.style.opacity=t.on?1:.25});
+  const w=waits(),cy=cycle()||[];
+  let gs='<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5 0 10z"/></marker></defs>';
+  w.forEach((j,i)=>{if(j<0)return;const [x,y]=PT[i],[a,b]=PT[j],d=Math.hypot(a-x,b-y),ux=(a-x)/d,uy=(b-y)/d;
+    gs+=`<line x1="${x+ux*22-uy*4}" y1="${y+uy*22+ux*4}" x2="${a-ux*24-uy*4}" y2="${b-uy*24+ux*4}" stroke="${cy.includes(i)?'#b91c1c':'#17201d'}" stroke-width="3" marker-end="url(#a)"/>`});
+  PT.forEach(([x,y],i)=>gs+=`<circle cx="${x}" cy="${y}" r="20" fill="${COL[i]}" opacity="${trucks[i].on?1:.25}"/><text x="${x}" y="${y+5}" text-anchor="middle" fill="#fff" font-weight="900">P${i}</text>`);
+  $('graph').innerHTML=gs;
+  const list=a=>a.map(c=>'R'+c).join(', ')||'none';
+  $('tbl').innerHTML=trucks.map((t,i)=>`<tr><th style="color:${COL[i]}">${name(i)}</th><td>${t.on?list(held(t)):'idle'}</td><td>${t.on?list(need(t))+(t.back?' (backing off)':''):'idle'}</td></tr>`).join('');
+  $('score').textContent=`Crossed: ${passed}. Deadlocks: ${jams}. Unsafe requests refused: ${refused}.`;
+  $('status').className=dead?'bad':'';
+  $('status').textContent=dead?'Deadlock! No truck can move. Press Reset.':trucks.some(t=>t.on)?'Traffic is moving':'Road is clear. Send a truck.';
+  $('hint').textContent=MODES[mode][1];
+  trucks.forEach((t,i)=>$('send'+i).disabled=t.on||dead);
+}
+$('road').innerHTML='<g class="bg"></g>'+COL.map((c,i)=>`<g class="truck" id="t${i}"><circle r="21" fill="${c}" stroke="#fff" stroke-width="4"/><text y="6" text-anchor="middle" fill="#fff" font-weight="900">P${i}</text></g>`).join('');
+for(const [k,[label]] of Object.entries(MODES)){const b=document.createElement('button');b.textContent=label;b.className=k===mode?'on':'';b.onclick=()=>{mode=k;[...$('modes').children].forEach(x=>x.className=x===b?'on':'');reset()};$('modes').append(b)}
+NAMES.forEach((n,i)=>{const d=document.createElement('div');d.className='row';d.innerHTML=`<select id="turn${i}" aria-label="${n} truck route"><option value="1">Left (1 block)</option><option value="2" selected>Straight (2)</option><option value="3">Right (3)</option></select><button id="send${i}">Send ${n}</button>`;$('senders').append(d);d.querySelector('button').onclick=()=>send(i)});
+$('rush').onclick=()=>{[0,1,2,3].forEach(send)};
+$('step').onclick=step;
+$('play').onclick=()=>{if(timer)return stop();if(dead||!trucks.some(t=>t.on))return;timer=setInterval(step,800);$('play').textContent='Pause'};
+$('reset').onclick=reset;
+reset();
+</script>
+</body>
+</html>
